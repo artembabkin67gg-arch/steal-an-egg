@@ -1,0 +1,1039 @@
+if _G.EmoteFling_GlobalCleanup then
+    pcall(function()
+        _G.EmoteFling_GlobalCleanup()
+    end)
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local TweenService = game:GetService("TweenService")
+local ContentProvider = game:GetService("ContentProvider")
+
+local LocalPlayer = Players.LocalPlayer
+
+local ModuleState = _G.ModuleState or {
+    EmoteFlingActive = false,
+    TurboFlingActive = false
+}
+_G.ModuleState = ModuleState
+
+local EmoteFlingConfig = {
+    Armed = true,
+    AnimId = "133566007754001",
+    Speed = 16,
+    Active = false,
+    Resolving = false,
+    antiFallEnabled = true,
+    antiFlingEnabled = true,
+    FlingKey = Enum.KeyCode.T,
+}
+
+local KICK_START = 0.10
+local KICK_WINDOW = 0.35
+local FLING_IMPULSE = 250000
+local FLING_SPIN = 250000
+
+local ResolvedAnimCache = {}
+local PreloadedTracks = {}
+
+local EmoteFlingTrack = nil
+local lastFireTime = 0
+local FIRE_COOLDOWN = 1
+
+local EventConnections = {}
+
+local function RegisterConnection(name, conn)
+    if EventConnections[name] then
+        pcall(function()
+            EventConnections[name]:Disconnect()
+        end)
+    end
+
+    EventConnections[name] = conn
+end
+
+local function DisconnectConnection(name)
+    if EventConnections[name] then
+        pcall(function()
+            EventConnections[name]:Disconnect()
+        end)
+
+        EventConnections[name] = nil
+    end
+end
+
+local function ResolveAnimationId(rawId)
+    if not rawId or type(rawId) ~= "string"
+        or rawId == "" or rawId:match("^%s*$") then
+        return nil
+    end
+
+    local numStr = rawId:match("%d+")
+    if not numStr then return nil end
+
+    local cached = ResolvedAnimCache[numStr]
+    if cached then return cached end
+
+    local numId = tonumber(numStr)
+    local resolved = nil
+
+    local ok, info = pcall(function()
+        return MarketplaceService:GetProductInfo(numId)
+    end)
+
+    if ok and info and (info.AssetTypeId == 24 or info.AssetTypeId == 61) then
+        local getOk, objects = pcall(function()
+            return game:GetObjects("rbxassetid://" .. numStr)
+        end)
+
+        if getOk and type(objects) == "table" then
+            for _, obj in pairs(objects) do
+                if typeof(obj) == "Instance" then
+                    if obj:IsA("Animation") then
+                        resolved = obj.AnimationId
+                        break
+                    end
+
+                    local childAnim = obj:FindFirstChildWhichIsA("Animation", true)
+
+                    if childAnim then
+                        resolved = childAnim.AnimationId
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    if not resolved then
+        resolved = "rbxassetid://" .. numStr
+    end
+
+    ResolvedAnimCache[numStr] = resolved
+    return resolved
+end
+
+local function PreloadAnimation(rawId)
+    if not rawId or rawId == "" then return end
+
+    task.spawn(function()
+        local finalId = ResolveAnimationId(rawId)
+        if not finalId then return end
+
+        pcall(function()
+            ContentProvider:PreloadAsync({finalId})
+        end)
+
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildWhichIsA("Humanoid")
+
+        if hum then
+            local anim = Instance.new("Animation")
+            anim.AnimationId = finalId
+
+            local ok, track = pcall(function()
+                return hum:LoadAnimation(anim)
+            end)
+
+            if ok and track then
+                PreloadedTracks[finalId] = track
+            end
+        end
+    end)
+end
+
+local function EmoteFlingCleanup()
+    EmoteFlingConfig.Active = false
+    ModuleState.EmoteFlingActive = false
+
+    if EmoteFlingTrack then
+        pcall(function()
+            EmoteFlingTrack:Stop()
+        end)
+
+        EmoteFlingTrack = nil
+    end
+
+    local char = LocalPlayer.Character
+
+    if char then
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+
+        if hrp then
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            hrp.Velocity = Vector3.zero
+            hrp.RotVelocity = Vector3.zero
+        end
+    end
+end
+
+local function FireEmoteFling()
+    local now = tick()
+
+    if now - lastFireTime < FIRE_COOLDOWN then return end
+    lastFireTime = now
+
+    if EmoteFlingConfig.Resolving then return end
+
+    if EmoteFlingConfig.Active then
+        EmoteFlingConfig.Active = false
+        return
+    end
+
+    if not EmoteFlingConfig.Armed then return end
+
+    local targetId = EmoteFlingConfig.AnimId
+
+    if type(targetId) ~= "string"
+        or targetId == ""
+        or targetId:match("^%s*$") then
+        return
+    end
+
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildWhichIsA("Humanoid")
+
+    if not (hrp and hum) then return end
+
+    local numStr = targetId:match("%d+")
+    local finalAnimId = numStr and ResolvedAnimCache[numStr]
+
+    if not finalAnimId then
+        EmoteFlingConfig.Resolving = true
+        finalAnimId = ResolveAnimationId(targetId)
+        EmoteFlingConfig.Resolving = false
+
+        if not finalAnimId then return end
+    end
+
+    local track = PreloadedTracks[finalAnimId]
+
+    if not track then
+        local anim = Instance.new("Animation")
+        anim.AnimationId = finalAnimId
+
+        local trackOk, t = pcall(function()
+            return hum:LoadAnimation(anim)
+        end)
+
+        if not trackOk or not t then return end
+
+        track = t
+        PreloadedTracks[finalAnimId] = track
+    end
+
+    EmoteFlingConfig.Active = true
+    ModuleState.EmoteFlingActive = true
+    EmoteFlingTrack = track
+
+    local animStopped = false
+    local trackStoppedConn
+
+    trackStoppedConn = track.Stopped:Once(function()
+        animStopped = true
+
+        if trackStoppedConn then
+            pcall(function()
+                trackStoppedConn:Disconnect()
+            end)
+        end
+    end)
+
+    track.Priority = Enum.AnimationPriority.Action
+    track.Looped = false
+
+    local startTime = tick()
+    track:Play(0.1)
+
+    local flip = 1
+    local timeout = tick() + 300
+    local kickEnd = startTime + KICK_START + KICK_WINDOW
+
+    task.spawn(function()
+        while EmoteFlingConfig.Active and not animStopped do
+            if tick() > timeout then break end
+
+            RunService.Heartbeat:Wait()
+
+            local c = LocalPlayer.Character
+            local r = c and c:FindFirstChild("HumanoidRootPart")
+            local h = c and c:FindFirstChildWhichIsA("Humanoid")
+
+            if not (r and h) then break end
+
+            local t = tick() - startTime
+            local inKick = (t >= KICK_START) and (tick() <= kickEnd)
+
+            if inKick then
+                local dir = h.MoveDirection
+                flip = flip * -1
+
+                r.AssemblyLinearVelocity = Vector3.new(
+                    FLING_IMPULSE * flip,
+                    0,
+                    FLING_IMPULSE * flip
+                )
+
+                r.AssemblyAngularVelocity = Vector3.new(
+                    FLING_SPIN * flip,
+                    FLING_SPIN * flip,
+                    FLING_SPIN * flip
+                )
+
+                RunService.RenderStepped:Wait()
+
+                if not EmoteFlingConfig.Active then break end
+
+                if dir.Magnitude > 0 then
+                    local spd = EmoteFlingConfig.Speed
+
+                    r.AssemblyLinearVelocity = Vector3.new(
+                        dir.X * spd,
+                        -2,
+                        dir.Z * spd
+                    )
+
+                    r.Velocity = Vector3.new(
+                        dir.X * spd,
+                        -2,
+                        dir.Z * spd
+                    )
+                else
+                    r.AssemblyLinearVelocity = Vector3.new(0, -2, 0)
+                    r.Velocity = Vector3.new(0, -2, 0)
+                end
+
+                r.AssemblyAngularVelocity = Vector3.zero
+                r.RotVelocity = Vector3.zero
+            else
+                if h.MoveDirection.Magnitude > 0 then
+                    local spd = EmoteFlingConfig.Speed
+
+                    r.AssemblyLinearVelocity = Vector3.new(
+                        h.MoveDirection.X * spd,
+                        -2,
+                        h.MoveDirection.Z * spd
+                    )
+                else
+                    r.AssemblyLinearVelocity = Vector3.new(0, -2, 0)
+                end
+
+                r.AssemblyAngularVelocity = Vector3.zero
+                r.RotVelocity = Vector3.zero
+
+                RunService.RenderStepped:Wait()
+            end
+        end
+
+        EmoteFlingCleanup()
+    end)
+end
+
+local function HookAntiFall(char)
+    task.spawn(function()
+        local r = char:WaitForChild("HumanoidRootPart", 10)
+
+        if r and EmoteFlingConfig.antiFallEnabled then
+            local rs = game:GetService("RunService")
+            local hb = rs.Heartbeat
+            local rsd = rs.RenderStepped
+            local z = Vector3.zero
+
+            DisconnectConnection("antiFallLoopConn")
+
+            local conn = hb:Connect(function()
+                if not EmoteFlingConfig.antiFallEnabled or not r.Parent then
+                    DisconnectConnection("antiFallLoopConn")
+                    return
+                end
+
+                local v = r.AssemblyLinearVelocity
+                r.AssemblyLinearVelocity = z
+
+                rsd:Wait()
+                r.AssemblyLinearVelocity = v
+            end)
+
+            RegisterConnection("antiFallLoopConn", conn)
+        end
+    end)
+end
+
+local function StartAntiFall()
+    EmoteFlingConfig.antiFallEnabled = true
+
+    if LocalPlayer.Character then
+        HookAntiFall(LocalPlayer.Character)
+    end
+
+    DisconnectConnection("antiFallRespawnConn")
+
+    local connRespawn = LocalPlayer.CharacterAdded:Connect(function(char)
+        EmoteFlingConfig.antiFallEnabled = true
+        HookAntiFall(char)
+        PreloadAnimation(EmoteFlingConfig.AnimId)
+    end)
+
+    RegisterConnection("antiFallRespawnConn", connRespawn)
+end
+
+local lastSafeCFrameFling = nil
+local isRecoveringFling = false
+
+local function StartAntiFling()
+    EmoteFlingConfig.antiFlingEnabled = true
+
+    local char = LocalPlayer.Character
+
+    if char and char:FindFirstChild("HumanoidRootPart") then
+        lastSafeCFrameFling = char.HumanoidRootPart.CFrame
+    end
+
+    DisconnectConnection("antiFlingLoopConn")
+
+    local conn = RunService.Stepped:Connect(function(_, dt)
+        if not EmoteFlingConfig.antiFlingEnabled then return end
+
+        local c = LocalPlayer.Character
+        local hrp = c and c:FindFirstChild("HumanoidRootPart")
+        local humanoid = c and c:FindFirstChild("Humanoid")
+
+        if hrp and humanoid and humanoid.Health > 0 then
+            local velocity = hrp.AssemblyLinearVelocity
+            local rotVelocity = hrp.AssemblyAngularVelocity
+            local mag = velocity.Magnitude
+            local rotMag = rotVelocity.Magnitude
+
+            if not lastSafeCFrameFling then
+                lastSafeCFrameFling = hrp.CFrame
+            end
+
+            local isControlledMotion = rotMag < 60
+            local currentState = humanoid:GetState()
+
+            local isFalling = velocity.Y < -50
+                and (
+                    currentState == Enum.HumanoidStateType.Freefall
+                    or currentState == Enum.HumanoidStateType.FallingDown
+                )
+
+            local maxLinear = EmoteFlingConfig.Active and 250 or 150
+            local maxVerticalUp = 250
+            local maxVerticalDown = -350
+
+            if isControlledMotion then
+                maxLinear = 1000
+                maxVerticalUp = 800
+
+                if isFalling then
+                    maxVerticalDown = -5000
+                else
+                    maxVerticalDown = -800
+                end
+            end
+
+            local isFlinged = rotMag > 120
+                or velocity.Y > maxVerticalUp
+                or velocity.Y < maxVerticalDown
+                or mag > maxLinear
+
+            if isFlinged then
+                isRecoveringFling = true
+
+                hrp.AssemblyLinearVelocity = Vector3.zero
+                hrp.AssemblyAngularVelocity = Vector3.zero
+
+                if lastSafeCFrameFling then
+                    hrp.CFrame = lastSafeCFrameFling
+                end
+
+                if currentState == Enum.HumanoidStateType.Physics
+                    or currentState == Enum.HumanoidStateType.Ragdoll
+                    or currentState == Enum.HumanoidStateType.FallingDown then
+
+                    humanoid:ChangeState(Enum.HumanoidStateType.Running)
+                    humanoid.PlatformStand = false
+                    humanoid.Sit = false
+                end
+            else
+                local distance = (
+                    hrp.Position - lastSafeCFrameFling.Position
+                ).Magnitude
+
+                if distance > 50 and mag < 100 and not isRecoveringFling then
+                    lastSafeCFrameFling = hrp.CFrame
+                end
+
+                if isControlledMotion and mag < 900 then
+                    lastSafeCFrameFling = hrp.CFrame
+                    isRecoveringFling = false
+                end
+            end
+        end
+    end)
+
+    RegisterConnection("antiFlingLoopConn", conn)
+end
+
+-- ============================================================================
+-- GUI: DROPKICK / ROYSTON SWIM STYLE
+-- ============================================================================
+
+local BACKGROUND_IMAGE = "rbxassetid://126599331997967"
+local ICE_BUTTON_IMAGE = "rbxassetid://125496304181034"
+
+local ICE_IMAGE_TRANSPARENCY = 0.38
+local ICE_TINT_TRANSPARENCY = 0.76
+
+local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local oldGui = playerGui:FindFirstChild("DropkickGUI")
+if oldGui then
+    oldGui:Destroy()
+end
+
+local guiClosed = false
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "DropkickGUI"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 20
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+gui.Parent = playerGui
+
+local frame = Instance.new("Frame")
+frame.Name = "MainFrame"
+frame.Size = UDim2.new(0, 280, 0, 190)
+frame.Position = UDim2.new(0.5, -140, 0.65, -95)
+frame.BackgroundTransparency = 1
+frame.BorderSizePixel = 0
+frame.ClipsDescendants = true
+frame.ZIndex = 1
+frame.Parent = gui
+
+local frameCorner = Instance.new("UICorner")
+frameCorner.CornerRadius = UDim.new(0, 14)
+frameCorner.Parent = frame
+
+local frameStroke = Instance.new("UIStroke")
+frameStroke.Color = Color3.fromRGB(130, 220, 255)
+frameStroke.Thickness = 1.5
+frameStroke.Transparency = 0.15
+frameStroke.Parent = frame
+
+-- ФОН
+
+local background = Instance.new("ImageLabel")
+background.Name = "WaterBackground"
+background.Size = UDim2.new(1, 0, 1, 0)
+background.BackgroundTransparency = 1
+background.BorderSizePixel = 0
+background.Image = BACKGROUND_IMAGE
+background.ScaleType = Enum.ScaleType.Crop
+background.ImageTransparency = 0
+background.ZIndex = 1
+background.Parent = frame
+
+local backgroundCorner = Instance.new("UICorner")
+backgroundCorner.CornerRadius = UDim.new(0, 14)
+backgroundCorner.Parent = background
+
+-- ЗАТЕМНЕНИЕ
+
+local overlay = Instance.new("Frame")
+overlay.Name = "BackgroundOverlay"
+overlay.Size = UDim2.new(1, 0, 1, 0)
+overlay.BackgroundColor3 = Color3.fromRGB(5, 28, 48)
+overlay.BackgroundTransparency = 0.38
+overlay.BorderSizePixel = 0
+overlay.ZIndex = 2
+overlay.Parent = frame
+
+local overlayCorner = Instance.new("UICorner")
+overlayCorner.CornerRadius = UDim.new(0, 14)
+overlayCorner.Parent = overlay
+
+local overlayGradient = Instance.new("UIGradient")
+overlayGradient.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Color3.fromRGB(30, 100, 145)),
+    ColorSequenceKeypoint.new(0.5, Color3.fromRGB(5, 35, 65)),
+    ColorSequenceKeypoint.new(1, Color3.fromRGB(35, 115, 155))
+})
+
+overlayGradient.Rotation = 35
+
+overlayGradient.Transparency = NumberSequence.new({
+    NumberSequenceKeypoint.new(0, 0.45),
+    NumberSequenceKeypoint.new(0.5, 0.25),
+    NumberSequenceKeypoint.new(1, 0.45)
+})
+
+overlayGradient.Parent = overlay
+
+-- АНИМАЦИЯ ФОНА
+
+task.spawn(function()
+    while not guiClosed and gui.Parent do
+        local tween = TweenService:Create(
+            overlayGradient,
+            TweenInfo.new(9, Enum.EasingStyle.Linear),
+            {
+                Rotation = overlayGradient.Rotation + 360
+            }
+        )
+
+        tween:Play()
+        tween.Completed:Wait()
+    end
+end)
+
+-- ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ
+
+local function addCorner(object, radius)
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, radius)
+    corner.Parent = object
+end
+
+-- ВЕРХНЯЯ ПАНЕЛЬ
+
+local header = Instance.new("Frame")
+header.Name = "Header"
+header.Size = UDim2.new(1, 0, 0, 40)
+header.BackgroundTransparency = 1
+header.BorderSizePixel = 0
+header.ZIndex = 3
+header.ClipsDescendants = true
+header.Parent = frame
+
+local headerCorner = Instance.new("UICorner")
+headerCorner.CornerRadius = UDim.new(0, 14)
+headerCorner.Parent = header
+
+-- ОБЩАЯ ЛЕДЯНАЯ КАРТИНКА
+
+local headerIceImage = Instance.new("ImageLabel")
+headerIceImage.Name = "HeaderIceImage"
+headerIceImage.Size = UDim2.new(1, 0, 1, 0)
+headerIceImage.Position = UDim2.new(0, 0, 0, 0)
+headerIceImage.BackgroundTransparency = 1
+headerIceImage.BorderSizePixel = 0
+headerIceImage.Image = ICE_BUTTON_IMAGE
+headerIceImage.ImageTransparency = ICE_IMAGE_TRANSPARENCY
+headerIceImage.ScaleType = Enum.ScaleType.Crop
+headerIceImage.Active = false
+headerIceImage.ZIndex = 4
+headerIceImage.Parent = header
+
+local headerIceCorner = Instance.new("UICorner")
+headerIceCorner.CornerRadius = UDim.new(0, 14)
+headerIceCorner.Parent = headerIceImage
+
+-- ОБЩИЙ ОТТЕНОК
+
+local headerTint = Instance.new("Frame")
+headerTint.Name = "HeaderIceTint"
+headerTint.Size = UDim2.new(1, 0, 1, 0)
+headerTint.BackgroundColor3 = Color3.fromRGB(65, 175, 215)
+headerTint.BackgroundTransparency = ICE_TINT_TRANSPARENCY
+headerTint.BorderSizePixel = 0
+headerTint.Active = false
+headerTint.ZIndex = 5
+headerTint.Parent = header
+
+local headerTintCorner = Instance.new("UICorner")
+headerTintCorner.CornerRadius = UDim.new(0, 14)
+headerTintCorner.Parent = headerTint
+
+-- ПЕРЕТАСКИВАНИЕ
+
+local dragArea = Instance.new("TextButton")
+dragArea.Name = "DragArea"
+dragArea.Size = UDim2.new(1, -75, 1, 0)
+dragArea.Position = UDim2.new(0, 0, 0, 0)
+dragArea.BackgroundTransparency = 1
+dragArea.Text = ""
+dragArea.AutoButtonColor = false
+dragArea.Active = true
+dragArea.ZIndex = 6
+dragArea.ClipsDescendants = true
+dragArea.Parent = header
+
+-- НАЗВАНИЕ
+
+local title = Instance.new("TextLabel")
+title.Name = "Title"
+title.Size = UDim2.new(1, -13, 1, 0)
+title.Position = UDim2.new(0, 13, 0, 0)
+title.BackgroundTransparency = 1
+title.Text = "DROPKICK"
+title.TextColor3 = Color3.fromRGB(255, 255, 255)
+title.TextSize = 16
+title.Font = Enum.Font.GothamBold
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Active = false
+title.ZIndex = 7
+title.Parent = dragArea
+
+-- СВЕРНУТЬ
+
+local minimizeButton = Instance.new("TextButton")
+minimizeButton.Name = "MinimizeButton"
+minimizeButton.Size = UDim2.new(0, 29, 0, 27)
+minimizeButton.Position = UDim2.new(1, -67, 0, 6)
+minimizeButton.BackgroundTransparency = 1
+minimizeButton.BorderSizePixel = 0
+minimizeButton.Text = "−"
+minimizeButton.TextColor3 = Color3.fromRGB(235, 250, 255)
+minimizeButton.TextSize = 20
+minimizeButton.Font = Enum.Font.GothamBold
+minimizeButton.AutoButtonColor = false
+minimizeButton.ZIndex = 8
+minimizeButton.Parent = header
+
+-- ПЛЮС
+
+local plusVertical = Instance.new("Frame")
+plusVertical.AnchorPoint = Vector2.new(0.5, 0.5)
+plusVertical.Position = UDim2.new(0.5, 0, 0.5, 0)
+plusVertical.Size = UDim2.new(0, 3, 0, 13)
+plusVertical.BackgroundColor3 = Color3.fromRGB(235, 250, 255)
+plusVertical.BorderSizePixel = 0
+plusVertical.Visible = false
+plusVertical.ZIndex = 9
+plusVertical.Parent = minimizeButton
+
+addCorner(plusVertical, 2)
+
+local plusHorizontal = Instance.new("Frame")
+plusHorizontal.AnchorPoint = Vector2.new(0.5, 0.5)
+plusHorizontal.Position = UDim2.new(0.5, 0, 0.5, 0)
+plusHorizontal.Size = UDim2.new(0, 13, 0, 3)
+plusHorizontal.BackgroundColor3 = Color3.fromRGB(235, 250, 255)
+plusHorizontal.BorderSizePixel = 0
+plusHorizontal.Visible = false
+plusHorizontal.ZIndex = 9
+plusHorizontal.Parent = minimizeButton
+
+addCorner(plusHorizontal, 2)
+
+-- ЗАКРЫТЬ
+
+local closeButton = Instance.new("TextButton")
+closeButton.Name = "CloseButton"
+closeButton.Size = UDim2.new(0, 29, 0, 27)
+closeButton.Position = UDim2.new(1, -34, 0, 6)
+closeButton.BackgroundTransparency = 1
+closeButton.BorderSizePixel = 0
+closeButton.Text = "×"
+closeButton.TextColor3 = Color3.fromRGB(235, 250, 255)
+closeButton.TextSize = 21
+closeButton.Font = Enum.Font.GothamBold
+closeButton.AutoButtonColor = false
+closeButton.ZIndex = 8
+closeButton.Parent = header
+
+-- СОДЕРЖИМОЕ
+
+local content = Instance.new("Frame")
+content.Name = "Content"
+content.Size = UDim2.new(1, 0, 1, -40)
+content.Position = UDim2.new(0, 0, 0, 40)
+content.BackgroundTransparency = 1
+content.ZIndex = 3
+content.Parent = frame
+
+-- ЛЕДЯНАЯ КНОПКА
+
+local function createIceButton(name, position, size, text, textSize)
+    local button = Instance.new("TextButton")
+    button.Name = name
+    button.Size = size
+    button.Position = position
+    button.BackgroundTransparency = 1
+    button.BorderSizePixel = 0
+    button.Text = ""
+    button.AutoButtonColor = false
+    button.ClipsDescendants = true
+    button.ZIndex = 4
+    button.Parent = content
+
+    addCorner(button, 9)
+
+    local image = Instance.new("ImageLabel")
+    image.Name = "IceImage"
+    image.Size = UDim2.new(1, 0, 1, 0)
+    image.Position = UDim2.new(0, 0, 0, 0)
+    image.BackgroundTransparency = 1
+    image.BorderSizePixel = 0
+    image.Image = ICE_BUTTON_IMAGE
+    image.ScaleType = Enum.ScaleType.Crop
+    image.ImageTransparency = ICE_IMAGE_TRANSPARENCY
+    image.Active = false
+    image.ZIndex = 5
+    image.Parent = button
+
+    addCorner(image, 9)
+
+    local tint = Instance.new("Frame")
+    tint.Name = "IceTint"
+    tint.Size = UDim2.new(1, 0, 1, 0)
+    tint.BackgroundColor3 = Color3.fromRGB(65, 175, 215)
+    tint.BackgroundTransparency = ICE_TINT_TRANSPARENCY
+    tint.BorderSizePixel = 0
+    tint.Active = false
+    tint.ZIndex = 6
+    tint.Parent = button
+
+    addCorner(tint, 9)
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(205, 245, 255)
+    stroke.Thickness = 1.3
+    stroke.Transparency = 0.2
+    stroke.Parent = button
+
+    local label = Instance.new("TextLabel")
+    label.Name = "ButtonText"
+    label.Size = UDim2.new(1, -8, 1, 0)
+    label.Position = UDim2.new(0, 4, 0, 0)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = Color3.fromRGB(255, 255, 255)
+    label.TextSize = textSize
+    label.Font = Enum.Font.GothamBold
+    label.TextXAlignment = Enum.TextXAlignment.Center
+    label.TextYAlignment = Enum.TextYAlignment.Center
+    label.TextStrokeColor3 = Color3.fromRGB(10, 45, 65)
+    label.TextStrokeTransparency = 0.55
+    label.Active = false
+    label.ZIndex = 7
+    label.Parent = button
+
+    return button, label, stroke, tint
+end
+
+-- DROPKICK
+
+local button = createIceButton(
+    "FlingButton",
+    UDim2.new(0, 10, 0, 12),
+    UDim2.new(1, -20, 0, 52),
+    "DROPKICK",
+    20
+)
+
+button.MouseButton1Click:Connect(function()
+    FireEmoteFling()
+end)
+
+-- KEYBIND LABEL
+
+local keybindLabel = Instance.new("TextLabel")
+keybindLabel.Name = "KeybindLabel"
+keybindLabel.Size = UDim2.new(1, -24, 0, 20)
+keybindLabel.Position = UDim2.new(0, 12, 0, 76)
+keybindLabel.BackgroundTransparency = 1
+keybindLabel.Text = "ACTIVATION KEY"
+keybindLabel.TextColor3 = Color3.fromRGB(210, 240, 255)
+keybindLabel.Font = Enum.Font.Gotham
+keybindLabel.TextSize = 12
+keybindLabel.TextXAlignment = Enum.TextXAlignment.Left
+keybindLabel.ZIndex = 7
+keybindLabel.Parent = content
+
+-- KEYBIND BUTTON
+
+local keybindButton, keybindText, kbStroke, kbTint = createIceButton(
+    "KeybindButton",
+    UDim2.new(0, 10, 0, 99),
+    UDim2.new(1, -20, 0, 36),
+    EmoteFlingConfig.FlingKey.Name,
+    15
+)
+
+-- СВЕРНУТЬ / РАЗВЕРНУТЬ
+
+local minimized = false
+local normalSize = UDim2.new(0, 280, 0, 190)
+local minimizedSize = UDim2.new(0, 280, 0, 40)
+
+local function setMinimized(state)
+    minimized = state
+
+    if minimized then
+        content.Visible = false
+        plusVertical.Visible = true
+        plusHorizontal.Visible = true
+        minimizeButton.Text = ""
+    else
+        content.Visible = true
+        plusVertical.Visible = false
+        plusHorizontal.Visible = false
+        minimizeButton.Text = "−"
+    end
+
+    TweenService:Create(
+        frame,
+        TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        {
+            Size = minimized and minimizedSize or normalSize
+        }
+    ):Play()
+end
+
+minimizeButton.MouseButton1Click:Connect(function()
+    setMinimized(not minimized)
+end)
+
+-- ПЕРЕТАСКИВАНИЕ
+
+local dragging = false
+local dragStart = nil
+local startPos = nil
+
+dragArea.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+
+        dragging = true
+        dragStart = input.Position
+        startPos = frame.Position
+
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+
+local dragInputConn = UserInputService.InputChanged:Connect(function(input)
+    if dragging
+        and (
+            input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch
+        ) then
+
+        local delta = input.Position - dragStart
+
+        frame.Position = UDim2.new(
+            startPos.X.Scale,
+            startPos.X.Offset + delta.X,
+            startPos.Y.Scale,
+            startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+
+RegisterConnection("dragInputConn", dragInputConn)
+
+-- ВЫБОР КЛАВИШИ
+
+local listeningForKey = false
+
+local function StopListening()
+    listeningForKey = false
+    keybindText.Text = EmoteFlingConfig.FlingKey.Name
+    kbStroke.Color = Color3.fromRGB(205, 245, 255)
+    kbTint.BackgroundColor3 = Color3.fromRGB(65, 175, 215)
+end
+
+keybindButton.MouseButton1Click:Connect(function()
+    if listeningForKey then
+        StopListening()
+        return
+    end
+
+    listeningForKey = true
+    keybindText.Text = "PRESS A KEY..."
+    kbStroke.Color = Color3.fromRGB(255, 220, 120)
+    kbTint.BackgroundColor3 = Color3.fromRGB(160, 115, 35)
+end)
+
+local keybindInputConn = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    if input.KeyCode == Enum.KeyCode.Unknown then return end
+
+    if listeningForKey then
+        if input.KeyCode == Enum.KeyCode.Escape then
+            StopListening()
+            return
+        end
+
+        EmoteFlingConfig.FlingKey = input.KeyCode
+        StopListening()
+        return
+    end
+
+    if input.KeyCode == EmoteFlingConfig.FlingKey then
+        FireEmoteFling()
+    end
+end)
+
+RegisterConnection("keybindInputConn", keybindInputConn)
+
+-- ПЕРЕРОЖДЕНИЕ ПЕРСОНАЖА
+
+DisconnectConnection("charAddedConn")
+
+local connCharAdded = LocalPlayer.CharacterAdded:Connect(function(newChar)
+    if EmoteFlingConfig.Active then
+        EmoteFlingConfig.Active = false
+    end
+end)
+
+RegisterConnection("charAddedConn", connCharAdded)
+
+-- ЗАКРЫТИЕ И ОЧИСТКА
+
+local isCleaningUp = false
+
+_G.EmoteFling_GlobalCleanup = function()
+    if isCleaningUp then return end
+
+    isCleaningUp = true
+    guiClosed = true
+
+    for name, _ in pairs(EventConnections) do
+        DisconnectConnection(name)
+    end
+
+    if EmoteFlingConfig.Active then
+        EmoteFlingConfig.Active = false
+    end
+
+    if gui and gui.Parent then
+        pcall(function()
+            gui:Destroy()
+        end)
+    end
+end
+
+closeButton.MouseButton1Click:Connect(function()
+    if _G.EmoteFling_GlobalCleanup then
+        pcall(function()
+            _G.EmoteFling_GlobalCleanup()
+        end)
+    else
+        guiClosed = true
+        gui:Destroy()
+    end
+end)
+
+-- ЗАПУСК
+
+StartAntiFall()
+StartAntiFling()
+
+PreloadAnimation(EmoteFlingConfig.AnimId)
+
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(0.5)
+    PreloadAnimation(EmoteFlingConfig.AnimId)
+end)
